@@ -83,6 +83,7 @@ thread_local! {
 struct AppState {
     config: AppConfig,
     config_path: PathBuf,
+    config_watcher_active: bool,
     last_config_modified: std::time::SystemTime,
     store: HiderStore,
     pin_store: PinStore,
@@ -118,6 +119,10 @@ pub struct FlyoutSnapshot {
     pub services: Vec<ServiceSnapshotInfo>,
     pub subservices: Vec<SubserviceSnapshotInfo>,
     pub startup_task: startup::StartupTaskStatus,
+    pub is_process_elevated: bool,
+    pub config_watcher_active: bool,
+    pub config_exists: bool,
+    pub restore_all_on_exit: bool,
     pub sentry_logging: bool,
     pub sentry_respawn: bool,
     pub sentry_tripped: bool,
@@ -547,6 +552,10 @@ pub fn app_get_flyout_snapshot() -> Option<FlyoutSnapshot> {
             services,
             subservices,
             startup_task: startup::query_task_status(),
+            is_process_elevated: startup::is_process_elevated(),
+            config_watcher_active: st.config_watcher_active,
+            config_exists: st.config_path.exists(),
+            restore_all_on_exit: st.config.hider.restore_all_on_exit,
             sentry_logging: st.config.sentry.logging_enabled,
             sentry_respawn: st.config.sentry.respawn_on_crash,
             sentry_tripped,
@@ -1241,6 +1250,11 @@ unsafe extern "system" fn window_proc(
                     "POWER_RESUME",
                     "System resumed from sleep / Modern Standby",
                 );
+                std::thread::spawn(|| {
+                    if startup::audit_and_sync_startup_task(false) {
+                        invalidate_flyout();
+                    }
+                });
                 APP_STATE.with(|state_cell| {
                     if let Ok(opt) = state_cell.try_borrow() {
                         if let Some(state) = opt.as_ref() {
@@ -1497,23 +1511,42 @@ fn main() {
         }
     }
 
+    let is_relaunch = args.iter().any(|a| a == "--relaunch");
+    let should_elevate_task = args.iter().any(|a| a == "--elevate-task");
+
     let (config, config_path) = AppConfig::load();
 
-    // Single-instance enforcement
+    // Single-instance enforcement (with brief wait window when relaunching elevated)
     let mut _mutex_handle: Option<HANDLE> = None;
     if config.general.single_instance {
-        unsafe {
-            let handle = CreateMutexW(
-                None,
-                true,
-                w!("Global\\WintilSingleInstanceMutex"),
-            );
-            if GetLastError() == ERROR_ALREADY_EXISTS {
-                return;
+        let max_attempts = if is_relaunch { 40 } else { 1 };
+        let mut acquired = false;
+        for attempt in 0..max_attempts {
+            unsafe {
+                let handle = CreateMutexW(
+                    None,
+                    true,
+                    w!("Global\\WintilSingleInstanceMutex"),
+                );
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    if let Ok(h) = handle {
+                        let _ = windows::Win32::Foundation::CloseHandle(h);
+                    }
+                    if attempt + 1 < max_attempts {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        continue;
+                    }
+                    return;
+                }
+                if let Ok(h) = handle {
+                    _mutex_handle = Some(h);
+                    acquired = true;
+                    break;
+                }
             }
-            if let Ok(h) = handle {
-                _mutex_handle = Some(h);
-            }
+        }
+        if !acquired {
+            return;
         }
     }
 
@@ -1540,6 +1573,9 @@ fn main() {
     }));
 
     sentry::init_launch_error_baseline();
+    if should_elevate_task && startup::is_process_elevated() {
+        startup::create_or_update_task(true);
+    }
     startup::ensure_persistent_task_if_needed();
 
     // Register Win32 message window class
@@ -1612,7 +1648,7 @@ fn main() {
             .unwrap_or_else(|_| std::time::SystemTime::now());
 
         // Background config modification watcher
-        let _ = SetTimer(hwnd, TIMER_CONFIG_WATCHER, 1000, None);
+        let config_watcher_active = SetTimer(hwnd, TIMER_CONFIG_WATCHER, 1000, None) != 0;
 
         // Register for Modern Standby / Sleep suspend-resume notifications
         let power_notify = RegisterSuspendResumeNotification(hwnd, DEVICE_NOTIFY_WINDOW_HANDLE);
@@ -1626,6 +1662,7 @@ fn main() {
             *cell.borrow_mut() = Some(AppState {
                 config,
                 config_path,
+                config_watcher_active,
                 last_config_modified,
                 store,
                 pin_store,

@@ -2042,7 +2042,10 @@ fn execute_flyout_action(hwnd: HWND, action: FlyoutAction) {
         }
 
         FlyoutAction::ToggleStartupElevation => {
-            crate::startup::toggle_elevation();
+            if crate::startup::toggle_elevation() {
+                crate::app_exit();
+                return;
+            }
             unsafe {
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -3208,7 +3211,12 @@ unsafe fn paint_keybinds_editor(
     // Bottom Status Line at y: 550..570
     SelectObject(hdc, font_small);
     SetTextColor(hdc, rgb(130, 130, 140));
-    let mut stat_w = to_wide("Hotkeys: Zero-Restart Hot Reload | Runtime Re-Registration Active");
+    let hk_stat = if snap.active_hotkey_count > 0 {
+        format!("Hotkeys: {} active | Zero-Restart Hot Reload", snap.active_hotkey_count)
+    } else {
+        "Hotkeys: Suspended | Zero-Restart Hot Reload".to_string()
+    };
+    let mut stat_w = to_wide(&hk_stat);
     let mut stat_rc = scale.rect(16, 550, 404, 570);
     DrawTextW(hdc, &mut stat_w, &mut stat_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 }
@@ -3925,9 +3933,14 @@ unsafe fn paint_window_ops_subview(
                 );
             }
 
-            SetTextColor(hdc, rgb(140, 140, 150));
+            SetTextColor(hdc, if snap.restore_all_on_exit { rgb(140, 140, 150) } else { rgb(251, 191, 36) });
             SelectObject(hdc, font_small);
-            let mut safe_w = to_wide("Restore all on exit is enabled to prevent orphaned windows.");
+            let safe_msg = if snap.restore_all_on_exit {
+                "Restore all on exit is enabled to prevent orphaned windows."
+            } else {
+                "Restore all on exit is disabled; hidden windows stay hidden on exit."
+            };
+            let mut safe_w = to_wide(safe_msg);
             let mut s_rc = srect(28, safe_top, 386, safe_bot);
             DrawTextW(hdc, &mut safe_w, &mut s_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         },
@@ -4909,11 +4922,43 @@ unsafe fn paint_settings_tab(
     let mut r1_rc = scale.rect(28, 86, 185, 108);
     DrawTextW(hdc, &mut r1_lbl, &mut r1_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-    let (st_color, st_status, btn_st_text) = if snap.startup_task.is_enabled {
-        (rgb(74, 222, 128), "● Active", "Enabled")
-    } else {
-        (rgb(150, 150, 160), "○ Disabled", "Enable")
-    };
+    let (st_color, st_status, btn_st_text, is_st_active, is_st_danger, st_tooltip) =
+        if snap.startup_task.is_enabled && snap.startup_task.path_matches_current_exe {
+            (
+                rgb(74, 222, 128),
+                "● Active",
+                "Enabled",
+                true,
+                false,
+                "Task: Windows Task Scheduler\nTrigger: At logon\nStatus: Path verified against current executable\nAction: Click to disable autostart on boot".to_string(),
+            )
+        } else if snap.startup_task.is_enabled {
+            let reg = snap
+                .startup_task
+                .registered_command
+                .as_deref()
+                .unwrap_or("<missing>");
+            (
+                rgb(251, 191, 36),
+                "⚠ Stale Path",
+                "Repair Path",
+                false,
+                true,
+                format!(
+                    "Task: Windows Task Scheduler\nStatus: Registered path does not match this executable\nRegistered: {}\nAction: Click to update task to current executable",
+                    reg
+                ),
+            )
+        } else {
+            (
+                rgb(150, 150, 160),
+                "○ Disabled",
+                "Enable",
+                false,
+                false,
+                "Task: Windows Task Scheduler\nTrigger: At logon\nAction: Click to enable autostart on boot".to_string(),
+            )
+        };
     SelectObject(hdc, font_small);
     SetTextColor(hdc, st_color);
     let mut st_w = to_wide(st_status);
@@ -4922,42 +4967,62 @@ unsafe fn paint_settings_tab(
 
     let btn_st_rc = scale.rect(275, 84, 392, 108);
     let is_st_hover = hovered_idx == Some(targets.len());
-    draw_button(hdc, btn_st_rc, btn_st_text, font_small, scale, is_st_hover, snap.startup_task.is_enabled, false);
+    draw_button(hdc, btn_st_rc, btn_st_text, font_small, scale, is_st_hover, is_st_active, is_st_danger);
     targets.push(ClickTarget {
         rect: btn_st_rc,
         action: FlyoutAction::ToggleStartupTask,
     });
     tooltips.push(TooltipHit {
         rect: btn_st_rc,
-        text: "Task: Windows Task Scheduler\nTrigger: At logon\nAction: Click to toggle autostart on boot".to_string(),
+        text: st_tooltip,
     });
 
-    // Row 2: Elevated privileges
+    // Row 2: Elevated privileges (reflects live process token, not just scheduled task XML)
     SelectObject(hdc, font_normal);
     SetTextColor(hdc, rgb(220, 220, 225));
     let mut r2_lbl = to_wide("Elevated");
     let mut r2_rc = scale.rect(28, 118, 185, 140);
     DrawTextW(hdc, &mut r2_lbl, &mut r2_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-    let (el_color, el_status, btn_el_text, is_el_active, is_el_danger, el_tooltip) = if snap.startup_task.is_highest_privilege {
-        (
-            rgb(74, 222, 128), // Green for elevated
-            "▲ Elevated",
-            "Highest ▲",
-            true,
-            false,
-            "Elevation (Administrator privileges) is required for window management on elevated windows and running elevated automations/tasks.\nAction: Click to toggle administrative elevation".to_string(),
-        )
-    } else {
-        (
-            rgb(239, 68, 68), // Red for non-elevated
-            "○ Standard",
-            "Elevate ▲",
-            false,
-            true, // Red alert styling
-            "Elevation (Administrator privileges) is required for window management on elevated windows and running elevated automations/tasks.\nAction: Click to elevate with administrator privileges".to_string(),
-        )
-    };
+    let (el_color, el_status, btn_el_text, is_el_active, is_el_danger, el_tooltip) =
+        if snap.is_process_elevated {
+            if snap.startup_task.is_highest_privilege {
+                (
+                    rgb(74, 222, 128), // Green for elevated process
+                    "▲ Elevated",
+                    "Highest ▲",
+                    true,
+                    false,
+                    "Process: Running with Administrator privileges\nStartup Task: HighestAvailable\nAction: Click to switch startup task to Standard privilege".to_string(),
+                )
+            } else {
+                (
+                    rgb(74, 222, 128), // Green for elevated process
+                    "▲ Elevated",
+                    "Task: Std",
+                    false,
+                    false,
+                    "Process: Running with Administrator privileges\nStartup Task: LeastPrivilege (Standard)\nAction: Click to elevate startup task to HighestAvailable".to_string(),
+                )
+            }
+        } else {
+            let task_note = if snap.startup_task.is_highest_privilege {
+                "Startup Task: HighestAvailable (not active for this session)"
+            } else {
+                "Startup Task: LeastPrivilege (Standard)"
+            };
+            (
+                rgb(239, 68, 68), // Red for non-elevated process
+                "○ Standard",
+                "Elevate ▲",
+                false,
+                true, // Red alert styling
+                format!(
+                    "Process: Running as Standard user (not elevated)\n{}\nAction: Click to relaunch elevated and sync startup task",
+                    task_note
+                ),
+            )
+        };
     SelectObject(hdc, font_small);
     SetTextColor(hdc, el_color);
     let mut el_w = to_wide(el_status);
@@ -5113,9 +5178,16 @@ unsafe fn paint_settings_tab(
     let mut ct_rc = scale.rect(28, 350, 210, 368);
     DrawTextW(hdc, &mut cfg_title_w, &mut ct_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
+    let (watch_color, watch_text) = if snap.config_watcher_active && snap.config_exists {
+        (rgb(74, 222, 128), "● Watcher Active")
+    } else if !snap.config_exists {
+        (rgb(251, 191, 36), "⚠ Config Missing")
+    } else {
+        (rgb(150, 150, 160), "○ Watcher Inactive")
+    };
     SelectObject(hdc, font_small);
-    SetTextColor(hdc, rgb(74, 222, 128));
-    let mut watch_w = to_wide("● Watcher Active");
+    SetTextColor(hdc, watch_color);
+    let mut watch_w = to_wide(watch_text);
     let mut w_rc = scale.rect(210, 350, 392, 368);
     DrawTextW(hdc, &mut watch_w, &mut w_rc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
