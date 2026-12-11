@@ -1,6 +1,6 @@
 #release builds
 /target
  
-automations/
+/automations/
 
 PROJECT_MAP.md
